@@ -1,0 +1,4 @@
+# BEACON Phone Module (nRF52840-QIAA, aQFN73)
+
+config BOARD_BEACON_PHONE
+	select SOC_NRF52840_QIAA

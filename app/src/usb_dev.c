@@ -30,9 +30,11 @@ USBD_DESC_SERIAL_NUMBER_DEFINE(ppg_sn);
 USBD_DESC_CONFIG_DEFINE(fs_cfg_desc, "FS Configuration");
 USBD_DESC_CONFIG_DEFINE(hs_cfg_desc, "HS Configuration");
 
-/* Bus powered, 100 mA. Use USB_SCD_SELF_POWERED if appropriate. */
-USBD_CONFIGURATION_DEFINE(ppg_fs_config, 0, 100, &fs_cfg_desc);
-USBD_CONFIGURATION_DEFINE(ppg_hs_config, 0, 100, &hs_cfg_desc);
+/* Bus powered. bMaxPower is in 2 mA units: 250 = 500 mA. The RF chain
+ * (synth, PA, LNA) is only enabled after SET_CONFIGURATION grants it. */
+#define PPG_USB_MAX_POWER_2MA 250
+USBD_CONFIGURATION_DEFINE(ppg_fs_config, 0, PPG_USB_MAX_POWER_2MA, &fs_cfg_desc);
+USBD_CONFIGURATION_DEFINE(ppg_hs_config, 0, PPG_USB_MAX_POWER_2MA, &hs_cfg_desc);
 
 static usbd_msg_cb_t user_cb;
 

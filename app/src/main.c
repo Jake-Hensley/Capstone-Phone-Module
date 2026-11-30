@@ -9,8 +9,16 @@
  * - Samples are written to the USB CDC ACM port as one JSON object per line:
  *       {"red":54123,"ir":78234,"t_ms":123456}\n
  *   but only while the host has DTR asserted.
- * - Lines received from the host are parsed; {"cmd":"sync"} is accepted for
- *   compatibility but only logged (there is no connection to read from).
+ * - Lines received from the host are parsed as commands:
+ *       {"cmd":"sync"}                    no-op, kept for compatibility
+ *       {"cmd":"tx","on":true|false}      CW carrier on/off; on also arms
+ *       {"cmd":"arm"}                     re-arm; required every 5 s while on
+ *       {"cmd":"freq","hz":2423600000}    2400-2483.5 MHz
+ *       {"cmd":"pwr","outa":N}            LMX2582 OUTA_POW, 0-31 or 48-63
+ *   Each command except sync is answered with {"ack":"<cmd>","err":<errno>}.
+ * - Once a second a TX status line is sent:
+ *       {"tx":{"state":"on","pa":1,"lock":1,...}}
+ *   Host software must ignore lines it does not recognise.
  *   Buffered samples are flushed as soon as DTR is asserted.
  *
  * Connect from a PC with: tio /dev/ttyACM0
@@ -33,6 +41,7 @@
 #include <zephyr/bluetooth/gap.h>
 
 #include "usb_dev.h"
+#include "txctl.h"
 
 LOG_MODULE_REGISTER(ppg_bridge, LOG_LEVEL_INF);
 
@@ -240,6 +249,23 @@ static void cdc_isr(const struct device *dev, void *user_data)
 	}
 }
 
+/* Queues one whole line if it fits; lines never interleave. */
+static bool cdc_try_write_line(const char *line, int len)
+{
+	k_spinlock_key_t key = k_spin_lock(&tx_lock);
+	bool fits = ring_buf_space_get(&tx_rb) >= (uint32_t)len;
+
+	if (fits) {
+		ring_buf_put(&tx_rb, (const uint8_t *)line, len);
+	}
+	k_spin_unlock(&tx_lock, key);
+
+	if (fits) {
+		uart_irq_tx_enable(cdc_dev);
+	}
+	return fits;
+}
+
 static void set_dtr(bool on)
 {
 	bool was = atomic_set(&dtr_on, on ? 1 : 0);
@@ -255,12 +281,26 @@ static void set_dtr(bool on)
 	}
 }
 
+static int usb_config_value;   /* last SET_CONFIGURATION value */
+
 static void usb_msg_cb(struct usbd_context *const ctx,
 		       const struct usbd_msg *msg)
 {
 	ARG_UNUSED(ctx);
 
 	switch (msg->type) {
+	case USBD_MSG_CONFIGURATION:
+		/* 500 mA is granted only once the host configures us. */
+		usb_config_value = msg->status;
+		LOG_INF("USB configuration %d", usb_config_value);
+		txctl_set_usb_configured(usb_config_value != 0);
+		break;
+	case USBD_MSG_SUSPEND:
+		txctl_set_usb_configured(false);   /* 2.5 mA suspend budget */
+		break;
+	case USBD_MSG_RESUME:
+		txctl_set_usb_configured(usb_config_value != 0);
+		break;
 	case USBD_MSG_CDC_ACM_CONTROL_LINE_STATE: {
 		uint32_t dtr = 0U;
 
@@ -279,6 +319,8 @@ static void usb_msg_cb(struct usbd_context *const ctx,
 	}
 	case USBD_MSG_RESET:
 	case USBD_MSG_VBUS_REMOVED:
+		usb_config_value = 0;
+		txctl_set_usb_configured(false);
 		set_dtr(false);
 		break;
 	default:
@@ -315,19 +357,7 @@ static void usb_writer_thread(void *p1, void *p2, void *p3)
 			continue;
 		}
 
-		while (atomic_get(&dtr_on)) {
-			k_spinlock_key_t key = k_spin_lock(&tx_lock);
-			bool fits = ring_buf_space_get(&tx_rb) >= (uint32_t)len;
-
-			if (fits) {
-				ring_buf_put(&tx_rb, (uint8_t *)line, len);
-			}
-			k_spin_unlock(&tx_lock, key);
-
-			if (fits) {
-				uart_irq_tx_enable(cdc_dev);
-				break;
-			}
+		while (atomic_get(&dtr_on) && !cdc_try_write_line(line, len)) {
 			k_msleep(1);   /* host is slow; wait for room */
 		}
 	}
@@ -434,11 +464,31 @@ static int start_scan(void)
 
 struct host_cmd {
 	char *cmd;
+	bool on;
+	uint64_t hz;
+	int32_t outa;
 };
+
+/* Bit i of json_obj_parse()'s return marks descriptor i as present. */
+enum { HC_CMD, HC_ON, HC_HZ, HC_OUTA };
 
 static const struct json_obj_descr host_cmd_descr[] = {
 	JSON_OBJ_DESCR_PRIM(struct host_cmd, cmd, JSON_TOK_STRING),
+	JSON_OBJ_DESCR_PRIM(struct host_cmd, on, JSON_TOK_TRUE),
+	JSON_OBJ_DESCR_PRIM(struct host_cmd, hz, JSON_TOK_UINT64),
+	JSON_OBJ_DESCR_PRIM(struct host_cmd, outa, JSON_TOK_NUMBER),
 };
+
+static void send_ack(const char *cmd, int err)
+{
+	char line[64];
+	int len = snprintk(line, sizeof(line), "{\"ack\":\"%s\",\"err\":%d}\n",
+			   cmd, err);
+
+	if (len > 0 && len < (int)sizeof(line) && atomic_get(&dtr_on)) {
+		(void)cdc_try_write_line(line, len);
+	}
+}
 
 static void handle_sync(void)
 {
@@ -471,6 +521,25 @@ static void handle_line(char *line, size_t len)
 
 	if (strcmp(cmd.cmd, "sync") == 0) {
 		handle_sync();
+	} else if (strcmp(cmd.cmd, "tx") == 0) {
+		if (!(ret & BIT(HC_ON))) {
+			send_ack("tx", -EINVAL);
+			return;
+		}
+		txctl_request(cmd.on);
+		send_ack("tx", 0);
+	} else if (strcmp(cmd.cmd, "arm") == 0) {
+		txctl_arm();
+		send_ack("arm", 0);
+	} else if (strcmp(cmd.cmd, "freq") == 0) {
+		send_ack("freq", (ret & BIT(HC_HZ)) ? txctl_set_freq(cmd.hz) : -EINVAL);
+	} else if (strcmp(cmd.cmd, "pwr") == 0) {
+		int err = -EINVAL;
+
+		if ((ret & BIT(HC_OUTA)) && cmd.outa >= 0 && cmd.outa <= 255) {
+			err = txctl_set_outa_pow((uint8_t)cmd.outa);
+		}
+		send_ack("pwr", err);
 	} else {
 		LOG_DBG("unknown cmd '%s'", cmd.cmd);
 	}
@@ -534,9 +603,54 @@ static void rx_work_handler(struct k_work *work)
  * main
  * ====================================================================== */
 
+static const char *tx_state_str(const struct txctl_status *st)
+{
+	if (st->fault != TXCTL_FAULT_NONE) {
+		return "fault";
+	}
+	if (st->pa_on) {
+		return "on";
+	}
+	if (st->synth_on) {
+		return st->locked ? "locked" : "locking";
+	}
+	return "off";
+}
+
+static void send_tx_status(void)
+{
+	struct txctl_status st;
+	char line[320];
+
+	txctl_get_status(&st);
+
+	int len = snprintk(line, sizeof(line),
+		"{\"tx\":{\"state\":\"%s\",\"pa\":%d,\"lock\":%d,\"lna\":%d,"
+		"\"usb\":%d,\"req\":%d,\"demo\":%d,\"arm_ms\":%u,"
+		"\"temp_cx100\":%d,\"thermal\":\"%s\",\"duty\":%u,"
+		"\"fault\":\"%s\",\"freq_hz\":%llu,\"outa\":%u,"
+		"\"i5v_ma\":%d,\"v3v3_mv\":%d}}\n",
+		tx_state_str(&st), st.pa_on, st.locked, st.lna_on,
+		st.usb_configured, st.host_on, st.demo, st.arm_left_ms,
+		st.temp_c_x100, txctl_thermal_str(st.thermal), st.duty_pct,
+		txctl_fault_str(st.fault), (unsigned long long)st.freq_hz,
+		st.outa_pow, st.i5v_ma, st.v3v3_mv);
+
+	if (len > 0 && len < (int)sizeof(line) && atomic_get(&dtr_on)) {
+		(void)cdc_try_write_line(line, len);
+	}
+}
+
 int main(void)
 {
 	int err;
+
+	/* Before USB: the TX chain must be in its safe state and the
+	 * interlocks running before the host can grant 500 mA. */
+	err = txctl_init();
+	if (err) {
+		LOG_ERR("TX control init failed (%d); TX disabled", err);
+	}
 
 	if (!device_is_ready(cdc_dev)) {
 		LOG_ERR("CDC ACM device not ready");
@@ -565,9 +679,23 @@ int main(void)
 		return 0;
 	}
 
-	/* Periodic health log on the debug console (never on the CDC port). */
-	for (;;) {
-		k_sleep(K_SECONDS(10));
+	/* TX status to the host every second; health log on the debug
+	 * console (never on the CDC port) every 10 s. */
+	for (uint32_t tick = 1U;; tick++) {
+		k_sleep(K_SECONDS(1));
+		send_tx_status();
+		if (tick % 10U != 0U) {
+			continue;
+		}
+
+		struct txctl_status st;
+
+		txctl_get_status(&st);
+		LOG_INF("tx %s, %d.%02d C, thermal %s, fault %s",
+			tx_state_str(&st), st.temp_c_x100 / 100,
+			st.temp_c_x100 % 100, txctl_thermal_str(st.thermal),
+			txctl_fault_str(st.fault));
+
 		long a = atomic_clear(&matched_advs);
 		long n = atomic_clear(&new_samples);
 		long d = atomic_clear(&dropped_samples);
