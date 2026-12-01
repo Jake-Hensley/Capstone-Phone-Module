@@ -19,7 +19,7 @@ struct lmx2582_pll {
 	uint16_t n;      /* PLL_N, 12 bits */
 	uint32_t num;    /* PLL_NUM */
 	uint32_t den;    /* PLL_DEN */
-	uint8_t mash;    /* MASH_ORDER: 0 = integer, 2 = second order */
+	uint8_t mash;    /* MASH_ORDER: 0 = integer, 3 = third order */
 };
 
 typedef void (*lmx2582_lock_lost_cb_t)(void);

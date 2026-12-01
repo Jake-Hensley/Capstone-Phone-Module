@@ -1,15 +1,22 @@
 /*
  * TI LMX2582 driver (datasheet SNAS680E).
  *
- * Signal path: OSCin -> (no doubler, Pre-R = 1, MULT bypass, Post-R = 1)
- * -> PFD at fOSC -> N divider (PLL_N_PRE = 2) -> VCO -> channel divider
- * SEG1 = /2 -> output A. Output B and the VCO-direct output A buffer are
- * powered down.
+ * Signal path: OSCin -> (doubler OSC_2X = 1, Pre-R = 1, MULT bypass,
+ * Post-R = 1) -> PFD at 2 * fOSC -> N divider (PLL_N_PRE = 2) -> VCO ->
+ * channel divider SEG1 = /2 -> output A. Output B and the VCO-direct
+ * output A buffer are powered down.
  *
  *   fVCO = fPD * 2 * (PLL_N + NUM / DEN),  fOUT = fVCO / 2
  *
- * With the 26 MHz TCXO and fOUT = 2423.6 MHz: fVCO = 4847.2 MHz,
- * PLL_N = 93, NUM / DEN = 14 / 65 (exact), second-order MASH.
+ * With the 26 MHz TCXO (fPD = 52 MHz) and fOUT = 2423.6 MHz:
+ * fVCO = 4847.2 MHz, PLL_N = 46, NUM / DEN = 79 / 130 (exact),
+ * third-order MASH.
+ *
+ * The board loop filter (C66 820p, R38 150R, C67 68n, R39 22R, C68 DNP,
+ * R40 0R, C69 3.3n) is designed for fPD = 52 MHz and Icp = 7.27 mA:
+ * about 60 kHz bandwidth, 62 deg phase margin
+ * (BEACON_PhoneModule docs/lmx2582_loop_filter.md). Changing OSC_2X or
+ * the charge-pump current below changes the loop dynamics.
  *
  * SPI frame (7.5): 24 bits, MSB first, mode 0. Bit 23 = R/W (0 = write),
  * bits 22:16 = address, bits 15:0 = data. Latched on CSB rising edge.
@@ -40,8 +47,13 @@ static const struct gpio_dt_spec lock = GPIO_DT_SPEC_GET(SYNTH_NODE, lock_gpios)
 
 #define REF_HZ ((uint32_t)DT_PROP(SYNTH_NODE, ref_freq_hz))
 
-/* Input path is all bypassed, so fPD = fOSC. Dual-loop PFD: 5-200 MHz. */
-#define PFD_HZ REF_HZ
+/* Reference doubler on, rest of the input path bypassed: fPD = 2 * fOSC.
+ * Doubler input 5-200 MHz, output 10-400 MHz (Table 7-1); needs a ~50 %
+ * duty-cycle reference, otherwise expect spurs at fOSC offset. */
+#define OSC_2X 1U
+#define PFD_HZ (REF_HZ * (OSC_2X + 1U))
+BUILD_ASSERT(REF_HZ >= 5000000U && REF_HZ <= 200000000U,
+	     "OSC_2X input range is 5-200 MHz");
 BUILD_ASSERT(PFD_HZ >= 10000000U && PFD_HZ <= 100000000U,
 	     "R0 FCAL_HPFD_ADJ/FCAL_LPFD_ADJ below assume 10 MHz <= fPD <= 100 MHz");
 
@@ -50,8 +62,9 @@ BUILD_ASSERT(PFD_HZ >= 10000000U && PFD_HZ <= 100000000U,
 #define LOCK_TIMEOUT_US   20000
 #define LOCK_POLL_US      100
 
-/* Table 7-2: minimum N for second-order MASH. */
-#define N_MIN_MASH2       16U
+/* Table 7-2: minimum N for third-order MASH. */
+#define MASH_FRAC         3U
+#define N_MIN_MASH3       18U
 #define N_MIN_INTEGER     9U
 #define N_MAX             4095U
 
@@ -74,8 +87,8 @@ BUILD_ASSERT(REF_HZ <= 200000000U, "CAL_CLK_DIV = 0 needs fOSC <= 200 MHz");
  * at 26 MHz that is 1.9 us. */
 #define R4_VAL            0x1943U
 
-/* R9: OSC_2X(11) = 0, REF_EN(9) = 1. */
-#define R9_VAL            0x0302U
+/* R9: OSC_2X(11), REF_EN(9) = 1. */
+#define R9_VAL            (0x0302U | (OSC_2X << 11))
 /* R10: MULT(11:7) = 1 (bypass). */
 #define R10_VAL           0x10D8U
 /* R11: PLL_R(11:4) = 1. */
@@ -91,12 +104,15 @@ BUILD_ASSERT(REF_HZ <= 200000000U, "CAL_CLK_DIV = 0 needs fOSC <= 200 MHz");
  * 0 = 0.156 mA. IDN must equal IUP. ICOARSE 0 or 2 is recommended for
  * lock-detect accuracy over temperature.
  *
- * TODO: must match the board loop filter design. Set to code 6
- * (0.937 mA) with ICOARSE = 0, the same current as the reset default
- * (code 3 x2), until the loop filter values are confirmed.
+ * Matches the board loop filter: code 31 (4.844 mA) x 1.5 (ICOARSE = 2)
+ * = 7.27 mA. At fPD = 52 MHz that gives ~60 kHz / 62 deg. The old
+ * setting (code 6, x1 = 0.937 mA at fPD = 26 MHz) gave ~8 kHz / 26 deg.
+ * If OSC_2X has to be turned off (doubler spurs), use ICOARSE = 3
+ * (12.1 mA): ~51 kHz / 61 deg, though TI advises against 3 for
+ * lock-detect accuracy.
  */
-#define CP_CODE           6U
-#define CP_ICOARSE        0U
+#define CP_CODE           31U
+#define CP_ICOARSE        2U
 #define R14_VAL           ((CP_CODE << 7) | (CP_CODE << 2) | CP_ICOARSE)
 
 #define R19_VAL           0x0965U   /* VCO_IDAC = 300 */
@@ -129,7 +145,7 @@ BUILD_ASSERT(REF_HZ <= 200000000U, "CAL_CLK_DIV = 0 needs fOSC <= 200 MHz");
 #define R37_VAL           0x4000U
 #define PLL_N_PRE         2U
 
-/* R39: PFD_DLY(13:8). Table 7-2: 1 for integer-N, 2 for 2nd order. */
+/* R39: PFD_DLY(13:8). Table 7-2: 1 for integer-N, 2 for 2nd/3rd order. */
 #define R39_VAL(dly)      (0x8004U | ((uint16_t)(dly) << 8))
 
 /* R46: OUTA_POW(13:8), OUTB_PD(7) = 1, OUTA_PD(6), MASH_ORDER(2:0). */
@@ -231,9 +247,9 @@ int lmx2582_calc(uint64_t fout_hz, struct lmx2582_pll *pll)
 	pll->n = (uint16_t)n;
 	pll->num = (uint32_t)rem;
 	pll->den = (uint32_t)den;
-	pll->mash = (rem == 0U) ? 0U : 2U;
+	pll->mash = (rem == 0U) ? 0U : MASH_FRAC;
 
-	if (n > N_MAX || n < ((pll->mash == 0U) ? N_MIN_INTEGER : N_MIN_MASH2)) {
+	if (n > N_MAX || n < ((pll->mash == 0U) ? N_MIN_INTEGER : N_MIN_MASH3)) {
 		return -ERANGE;
 	}
 	return 0;
