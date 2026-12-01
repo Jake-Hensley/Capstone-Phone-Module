@@ -62,11 +62,12 @@ BUILD_ASSERT(PFD_HZ >= 10000000U && PFD_HZ <= 100000000U,
 #define LOCK_TIMEOUT_US   20000
 #define LOCK_POLL_US      100
 /* The datasheet does not say whether the Vtune lock detect (LD_TYPE = 1)
- * stays low while FCAL runs; Vtune is parked mid-rail then, which is
- * inside the "locked" window. So ignore MUXOUT for longer than a typical
- * calibration (590 us at 7 GHz with the default, slower cal clock;
- * section 8.1.8), then require it high on several consecutive polls.
- * The loop itself settles in ~55 us after calibration. */
+ * stays low while FCAL runs. If Vtune sits inside its "locked" window
+ * during calibration, MUXOUT could read high before the VCO is on
+ * frequency. So ignore MUXOUT for longer than a typical calibration
+ * (590 us with default settings, section 8.1.8), then require it high on
+ * several consecutive polls. The loop itself settles in ~55 us after
+ * calibration. Tighten once the real calibration time is measured. */
 #define LOCK_MIN_WAIT_US  1000
 #define LOCK_STABLE_POLLS 5
 

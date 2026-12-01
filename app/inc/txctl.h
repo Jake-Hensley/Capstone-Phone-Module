@@ -21,8 +21,18 @@
 #define TXCTL_DEFAULT_FREQ_HZ  2423600000ULL
 #define TXCTL_FREQ_MIN_HZ      2400000000ULL
 #define TXCTL_FREQ_MAX_HZ      2483500000ULL
-/* PA input must stay <= 0 dBm. Start low; raise after bench measurement. */
-#define TXCTL_DEFAULT_OUTA_POW 0U
+/*
+ * OUTA_POW for 0 dBm at the CC2595 input (its Pout = +20 dBm test point).
+ * Path: RFoutAP (R41 50R pull-up, OUTAM terminated) -> C71 -> 3.0 dB pi pad
+ * (R29 300R / R30 17.8R / R31 300R) -> PA_IN, so OUTAP needs about +3 dBm.
+ * SNAS680E Fig 6-13 (50R pull-up, 5.4 GHz) plus ~0.9 dB at 2.42 GHz
+ * (Fig 6-12), estimated power at the PA input:
+ *   code 4: -1.1 dBm   5: -0.5 dBm   6: +0.2 dBm   7: +0.7 dBm   8: +1.3 dBm
+ * Read off typical curves (about +/-1.5 dB) and assuming a 50R PA input:
+ * trim on the bench. Maximum output (~+10 dBm, code 28-30) gives about
+ * +7 dBm at PA_IN, below the CC2595 +10 dBm absolute maximum.
+ */
+#define TXCTL_DEFAULT_OUTA_POW 6U
 
 enum txctl_thermal {
 	TXCTL_THERMAL_OK,
