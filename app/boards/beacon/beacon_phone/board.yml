@@ -1,5 +1,0 @@
-board:
-  name: beacon_phone
-  full_name: BEACON Phone Module
-  socs:
-    - name: nrf52840
