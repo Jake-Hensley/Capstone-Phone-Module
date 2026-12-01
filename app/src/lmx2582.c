@@ -61,6 +61,14 @@ BUILD_ASSERT(PFD_HZ >= 10000000U && PFD_HZ <= 100000000U,
 #define CE_SETTLE_MS      10   /* supplies and TCXO after CE high */
 #define LOCK_TIMEOUT_US   20000
 #define LOCK_POLL_US      100
+/* The datasheet does not say whether the Vtune lock detect (LD_TYPE = 1)
+ * stays low while FCAL runs; Vtune is parked mid-rail then, which is
+ * inside the "locked" window. So ignore MUXOUT for longer than a typical
+ * calibration (590 us at 7 GHz with the default, slower cal clock;
+ * section 8.1.8), then require it high on several consecutive polls.
+ * The loop itself settles in ~55 us after calibration. */
+#define LOCK_MIN_WAIT_US  1000
+#define LOCK_STABLE_POLLS 5
 
 /* Table 7-2: minimum N for third-order MASH. */
 #define MASH_FRAC         3U
@@ -284,14 +292,20 @@ static int calibrate(void)
 	}
 
 	const int64_t start = k_uptime_get();
+	unsigned int high = 0;
 
+	k_usleep(LOCK_MIN_WAIT_US);
 	do {
-		k_usleep(LOCK_POLL_US);
 		if (gpio_pin_get_dt(&lock) == 1) {
-			LOG_DBG("locked after ~%lld ms", k_uptime_get() - start);
-			lock_irq_enable(true);
-			return 0;
+			if (++high >= LOCK_STABLE_POLLS) {
+				LOG_DBG("locked after ~%lld ms", k_uptime_get() - start);
+				lock_irq_enable(true);
+				return 0;
+			}
+		} else {
+			high = 0;
 		}
+		k_usleep(LOCK_POLL_US);
 	} while (k_uptime_get() - start < LOCK_TIMEOUT_US / 1000);
 
 	LOG_WRN("no lock after %u us", LOCK_TIMEOUT_US);
